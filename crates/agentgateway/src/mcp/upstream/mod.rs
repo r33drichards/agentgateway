@@ -6,6 +6,7 @@ mod streamablehttp;
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::OnceLock;
 
 use agent_core::prelude::AssertSize;
 pub(crate) use client::McpHttpClient;
@@ -520,8 +521,53 @@ fn target_condition_passes(target: &McpTarget, ctx: &IncomingRequestContext) -> 
 	})
 }
 
+/// Session properties that cannot be reconstructed from an encoded list of
+/// upstream session IDs. Only retained for opt-in stateful HTTP sessions.
+#[derive(Debug)]
+pub(super) struct DynamicTargets {
+	pub(super) client: RwLock<rmcp::model::ClientConfig>,
+	pub changes: tokio::sync::watch::Receiver<()>,
+}
+
+impl DynamicTargets {
+	pub(super) fn negotiate(&self, info: &mut rmcp::model::ServerConfig) {
+		use rmcp::model::{ProtocolVersion, TASKS_EXTENSION_ID};
+		let mut client = self.client.write().expect("write lock");
+		client.protocol_version = info.protocol_version.clone();
+		let caps = &mut info.capabilities;
+		caps.tools.get_or_insert_default().list_changed = Some(true);
+		// The gateway can route a task to a later target, even when the host has no
+		// task-capable tools. Never carry the extension across a protocol downgrade.
+		if info.protocol_version != ProtocolVersion::V_2025_11_25 {
+			for extensions in [&mut client.capabilities.extensions, &mut caps.extensions] {
+				if let Some(ext) = extensions {
+					ext.remove(TASKS_EXTENSION_ID);
+					if ext.is_empty() {
+						*extensions = None;
+					}
+				}
+			}
+		} else if client
+			.capabilities
+			.extensions
+			.as_ref()
+			.is_some_and(|ext| ext.contains_key(TASKS_EXTENSION_ID))
+		{
+			caps
+				.extensions
+				.get_or_insert_default()
+				.entry(TASKS_EXTENSION_ID.to_string())
+				.or_default();
+		}
+	}
+}
+
 #[derive(Debug)]
 pub(crate) struct UpstreamGroup {
+	pub(super) dynamic: OnceLock<Arc<DynamicTargets>>,
+	// A new target may be reached by several concurrent requests. Each request
+	// builds a fresh policy client, but all of them share this handshake gate.
+	pending: HashMap<Strng, Arc<tokio::sync::OnceCell<()>>>,
 	backend: McpBackendGroup,
 	client: PolicyClient,
 	by_name: IndexMap<Strng, Arc<upstream::Upstream>>,
@@ -575,12 +621,37 @@ impl UpstreamGroup {
 			backend,
 			client,
 			by_name: IndexMap::new(),
+			dynamic: prev.map(|p| p.dynamic.clone()).unwrap_or_default(),
+			pending: HashMap::new(),
 			extensions: prev.map(|p| p.extensions.clone()).unwrap_or_default(),
 			default_target_name,
 			is_multiplexing,
 			all_targets_conditioned_out,
 		};
 		s.setup_connections(prev)?;
+		if let Some(prev) = prev
+			&& s.dynamic.get().is_some()
+		{
+			if prev
+				.by_name
+				.keys()
+				.any(|name| !s.by_name.contains_key(name))
+			{
+				s.extensions
+					.write()
+					.expect("write lock")
+					.retain(|name, _| s.by_name.contains_key(name));
+			}
+			for name in s.by_name.keys() {
+				if !prev.by_name.contains_key(name) {
+					s.pending.insert(name.clone(), Default::default());
+				} else if let Some(gate) = prev.pending.get(name)
+					&& !gate.initialized()
+				{
+					s.pending.insert(name.clone(), gate.clone());
+				}
+			}
+		}
 		if s.by_name.is_empty() {
 			if all_targets_conditioned_out {
 				return Ok(s);
@@ -661,6 +732,66 @@ impl UpstreamGroup {
 			.map(|t| &t.list_cache)
 	}
 
+	pub(super) fn ready(&self, name: &str) -> bool {
+		self.pending.get(name).is_none_or(|gate| gate.initialized())
+	}
+
+	/// Complete both halves of the handshake before the first request to a
+	/// newly added target. Never replay application calls, even on failure.
+	pub(super) async fn ensure_initialized(
+		&self,
+		name: &str,
+		con: &Upstream,
+		ctx: &IncomingRequestContext,
+	) -> Result<(), UpstreamError> {
+		let Some(gate) = self.pending.get(name) else {
+			return Ok(());
+		};
+		gate
+			.get_or_try_init(|| {
+				Box::pin(async {
+					let init = self
+						.dynamic
+						.get()
+						.expect("pending target in dynamic session")
+						.client
+						.read()
+						.expect("read lock")
+						.clone();
+					// A prior cancelled or failed attempt may have received response headers.
+					con.set_session_id(None, None);
+					let req = JsonRpcRequest::new(
+						rmcp::model::RequestId::Number(0),
+						rmcp::model::InitializeRequest::new(init.clone()).into(),
+					);
+					let response = Box::pin(con.generic_stream(name, req, ctx)).await?;
+					let Some(rmcp::model::ServerResult::InitializeResult(result)) =
+						super::handler::Relay::first_response(response).await?
+					else {
+						return Err(UpstreamError::Unavailable(format!(
+							"invalid initialize result from {name}"
+						)));
+					};
+					if result.protocol_version != init.protocol_version {
+						return Err(UpstreamError::Unavailable(format!(
+							"incompatible protocol version from {name}"
+						)));
+					}
+					con
+						.generic_notification(
+							name,
+							rmcp::model::InitializedNotification::default().into(),
+							ctx,
+						)
+						.await?;
+					self.record_extensions(name, result.capabilities.extensions.as_ref());
+					Ok(())
+				})
+			})
+			.await
+			.map(|_| ())
+	}
+
 	/// Sends `request` to `target_name`, serving list requests from the target's list cache.
 	pub(crate) async fn stream(
 		&self,
@@ -669,6 +800,7 @@ impl UpstreamGroup {
 		request: JsonRpcRequest<ClientRequest>,
 		ctx: &IncomingRequestContext,
 	) -> Result<mergestream::Messages, UpstreamError> {
+		self.ensure_initialized(target_name, con, ctx).await?;
 		match self.list_cache(target_name).filter(|cache| cache.enabled) {
 			Some(cache) => cache.stream(target_name, con, request, ctx).await,
 			None => con.generic_stream(target_name, request, ctx).await,

@@ -129,6 +129,7 @@ pub struct Store {
 	tcp_routes: HbHashMap<RouteTarget, Arc<TCPRouteSet>>,
 	// Ordered by key, so the first route is the oldest.
 	udp_routes: HashMap<ListenerKey, BTreeMap<RouteKey, Arc<UDPRoute>>>,
+	mcp_target_changes: HashMap<agent::ResourceName, watch::Sender<()>>,
 	listener_change_tx: watch::Sender<u64>,
 	listener_change_rx: watch::Receiver<u64>,
 
@@ -752,6 +753,7 @@ impl Store {
 			http_routes: Default::default(),
 			tcp_routes: Default::default(),
 			udp_routes: Default::default(),
+			mcp_target_changes: Default::default(),
 			listener_change_tx,
 			listener_change_rx,
 			tx,
@@ -1723,6 +1725,16 @@ impl Store {
 		self.policies_by_key.values().cloned().collect()
 	}
 
+	pub(crate) fn subscribe_mcp_targets(
+		&self,
+		name: &agent::ResourceName,
+	) -> Option<watch::Receiver<()>> {
+		self
+			.mcp_target_changes
+			.get(name)
+			.map(watch::Sender::subscribe)
+	}
+
 	pub fn backend(&self, r: &BackendKey) -> Option<Arc<BackendWithPolicies>> {
 		self.backends.get(r).cloned()
 	}
@@ -1760,7 +1772,11 @@ impl Store {
         fields(bind),
     )]
 	pub fn remove_backend(&mut self, backend: BackendKey) {
-		self.backends.remove(&backend);
+		if let Some(old) = self.backends.remove(&backend)
+			&& let Backend::MCP(name, _) = &old.backend
+		{
+			self.mcp_target_changes.remove(name);
+		}
 	}
 
 	#[instrument(
@@ -1888,8 +1904,35 @@ impl Store {
 		{
 			preload_tokenizers()
 		}
-		let arc = Arc::new(b);
-		self.backends.insert(key, arc);
+		let old = self.backends.get(&key).map(|b| &b.backend);
+		if let Some(Backend::MCP(name, _)) = old
+			&& !matches!(&b.backend, Backend::MCP(next, _) if next == name)
+		{
+			self.mcp_target_changes.remove(name);
+		}
+		if let Backend::MCP(name, next) = &b.backend {
+			let tx = self
+				.mcp_target_changes
+				.entry(name.clone())
+				.or_insert_with(|| watch::channel(()).0);
+			// Conditional targets are bound to the original request identity. A changed
+			// condition still invalidates the session through conditions_match.
+			if tx.receiver_count() > 0
+				&& let Some(Backend::MCP(_, prev)) = old
+			{
+				let names = |m: &agent::McpBackend| {
+					m.targets
+						.iter()
+						.filter(|t| t.condition.is_none())
+						.map(|t| t.name.clone())
+						.collect::<BTreeSet<_>>()
+				};
+				if names(prev) != names(next) {
+					tx.send_replace(());
+				}
+			}
+		}
+		self.backends.insert(key, Arc::new(b));
 	}
 
 	pub fn insert_policy(&mut self, pol: TargetedPolicy) {

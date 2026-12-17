@@ -360,6 +360,10 @@ impl Session {
 		self.relay.upstreams.has_connection_teardown()
 	}
 
+	pub(super) fn dynamic(&self) -> bool {
+		self.relay.upstreams.dynamic.get().is_some()
+	}
+
 	/// delete any active sessions
 	pub async fn delete_session(&self, parts: Parts) -> Result<Response, ProxyError> {
 		let ctx = IncomingRequestContext::new(&parts);
@@ -499,7 +503,7 @@ impl Session {
 			l.session_id = session_id;
 		});
 
-		self.strip_unsupported_client_capabilities(&mut init_request.params.capabilities, &ctx);
+		self.strip_unsupported_client_capabilities(&mut init_request.params.capabilities, &ctx, false);
 		self
 			.relay
 			.send_single(
@@ -558,7 +562,35 @@ impl Session {
 				self.strip_unsupported_client_capabilities_from_meta(&mut r.request, &ctx);
 				match &mut r.request {
 					ClientRequest::InitializeRequest(ir) => {
-						self.strip_unsupported_client_capabilities(&mut ir.params.capabilities, &ctx);
+						let inputs = &self.relay.policy_client.inputs;
+						let stateful_http = !self.synthetic && self.tx.is_none();
+						let allow_tasks = stateful_http
+							&& inputs.cfg.mcp.session_tasks
+							&& ir.params.protocol_version == ProtocolVersion::V_2025_11_25;
+						self.strip_unsupported_client_capabilities(
+							&mut ir.params.capabilities,
+							&ctx,
+							allow_tasks,
+						);
+						if stateful_http
+							&& inputs.cfg.mcp.dynamic_targets
+							&& let Some(backend) = self.relay.backend_id.as_ref()
+							&& let Some(changes) = inputs.stores.read_binds().subscribe_mcp_targets(backend)
+						{
+							// Store the filtered capabilities and client identity only. Request metadata
+							// and HTTP headers belong to the individual request, never to a later target.
+							let client = ClientConfig::new(
+								ir.params.capabilities.clone(),
+								ir.params.client_info.clone(),
+							)
+							.with_protocol_version(ir.params.protocol_version.clone());
+							self.relay.upstreams.dynamic.get_or_init(|| {
+								Arc::new(super::upstream::DynamicTargets {
+									client: RwLock::new(client),
+									changes,
+								})
+							});
+						}
 
 						let pv = ir.params.protocol_version.clone();
 						let res = Box::pin(
@@ -571,7 +603,9 @@ impl Session {
 							),
 						)
 						.await;
-						if let Some(sessions) = self.relay.get_sessions() {
+						if self.relay.upstreams.dynamic.get().is_none()
+							&& let Some(sessions) = self.relay.get_sessions()
+						{
 							let s = http::sessionpersistence::SessionState::MCP(
 								http::sessionpersistence::MCPSessionState::new(
 									sessions,
@@ -959,14 +993,16 @@ impl Session {
 		&self,
 		capabilities: &mut rmcp::model::ClientCapabilities,
 		ctx: &IncomingRequestContext,
+		allow_tasks: bool,
 	) {
 		if !mcp::handler::ctx_downstream_modern(ctx) {
 			// Legacy clients require reverse JSON-RPC routing for these capabilities.
 			capabilities.roots = None;
 			capabilities.sampling = None;
 			capabilities.elicitation = None;
-			// The tasks extension (SEP-2663) is undefined for legacy protocol versions.
-			if let Some(extensions) = capabilities.extensions.as_mut() {
+			// SEP-2663 is normally modern-only. Some session implementations
+			// explicitly negotiate it on initialize. Keep the legacy default for everyone else.
+			if !allow_tasks && let Some(extensions) = capabilities.extensions.as_mut() {
 				extensions.remove(rmcp::model::TASKS_EXTENSION_ID);
 				if extensions.is_empty() {
 					capabilities.extensions = None;
@@ -985,7 +1021,7 @@ impl Session {
 		let Some(mut capabilities) = message.get_meta().client_capabilities() else {
 			return;
 		};
-		self.strip_unsupported_client_capabilities(&mut capabilities, ctx);
+		self.strip_unsupported_client_capabilities(&mut capabilities, ctx, false);
 		message.get_meta_mut().set_client_capabilities(capabilities);
 	}
 }

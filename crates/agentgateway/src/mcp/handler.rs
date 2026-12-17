@@ -648,7 +648,9 @@ impl Relay {
 
 	/// Consume a response stream until the first result, error data, or end.
 	/// `Ok(None)` means the target rejected the list method as unsupported.
-	async fn first_response(stream: Messages) -> Result<Option<ServerResult>, UpstreamError> {
+	pub(super) async fn first_response(
+		stream: Messages,
+	) -> Result<Option<ServerResult>, UpstreamError> {
 		let mut stream = std::pin::pin!(stream);
 		while let Some(msg) = stream.next().await {
 			match msg {
@@ -963,6 +965,9 @@ impl Relay {
 						c.subscribe = None;
 					}
 				}
+				if let Some(dynamic) = upstreams.dynamic.get() {
+					dynamic.negotiate(&mut ir);
+				}
 				return Ok(ir.into());
 			}
 
@@ -991,16 +996,17 @@ impl Relay {
 				}
 			}
 
-			Ok(
-				Self::get_info(
-					lowest_version,
-					notifications,
-					upstream_instructions,
-					upstreams.merged_extensions(&HashMap::new()),
-					upstreams.server_overrides(),
-				)
-				.into(),
-			)
+			let mut info = Self::get_info(
+				lowest_version,
+				notifications,
+				upstream_instructions,
+				upstreams.merged_extensions(&HashMap::new()),
+				upstreams.server_overrides(),
+			);
+			if let Some(dynamic) = upstreams.dynamic.get() {
+				dynamic.negotiate(&mut info);
+			}
+			Ok(info.into())
 		})
 	}
 
@@ -1561,6 +1567,10 @@ impl Relay {
 				"unknown service {service_name}"
 			)));
 		};
+		self
+			.upstreams
+			.ensure_initialized(service_name, us, &ctx)
+			.await?;
 		let guardrails = self.build_guardrails_ctx(&r, &ctx, vec![service_name.to_string()]);
 		let mcp_log = mcp_log.or_else(|| ctx.extensions().get::<AsyncLog<MCPInfo>>().cloned());
 		let cel = CelExecWrapper::from(ctx.clone());
@@ -1671,7 +1681,14 @@ impl Relay {
 			.iter_named()
 			.map(|(name, con)| {
 				let ctx = &ctx;
-				async move { (name.clone(), con.get_event_stream(name.as_str(), ctx).await) }
+				async move {
+					let result = async {
+						self.upstreams.ensure_initialized(&name, &con, ctx).await?;
+						con.get_event_stream(name.as_str(), ctx).await
+					}
+					.await;
+					(name, result)
+				}
 			})
 			.collect();
 
@@ -1697,7 +1714,7 @@ impl Relay {
 					} else {
 						false
 					};
-					if is_405 && self.upstreams.is_multiplexing {
+					if is_405 && (self.upstreams.is_multiplexing || self.upstreams.dynamic.get().is_some()) {
 						debug!("upstream '{}' does not support GET stream, skipping", name);
 						unsupported_get_streams += 1;
 						continue;
@@ -1718,6 +1735,12 @@ impl Relay {
 			}
 		}
 
+		if let Some(dynamic) = self.upstreams.dynamic.get() {
+			streams.push((
+				Strng::default(),
+				Messages::target_changes(dynamic.changes.clone()),
+			));
+		}
 		if streams.is_empty() {
 			if unsupported_get_streams > 0 && unsupported_get_streams == self.upstreams.size() {
 				return Err(crate::proxy::ProxyError::MCP(mcp::Error::GetStreamNotSupported).into());
@@ -1931,6 +1954,7 @@ impl Relay {
 		let futs: Vec<_> = self
 			.upstreams
 			.iter_named()
+			.filter(|(name, _)| self.upstreams.ready(name))
 			.map(|(name, con)| {
 				let notification = r.notification.clone();
 				let ctx = &ctx;

@@ -1908,6 +1908,196 @@ async fn modern_request(
 	terminal_message(&text, id)
 }
 
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn dynamic_target_changes_reuse_one_http_session(#[case] downgrade: bool) {
+	use crate::types::agent::McpPrefixMode;
+	use futures_util::StreamExt;
+	use serde_json::json;
+
+	// The fixed-version server also returns HTTP 405 on GET. The gateway
+	// can still deliver its own target-change events.
+	let (host, capture) = if downgrade {
+		let (host, capture) = mock_mrtr_streamable_http_server().await;
+		(host, Some(capture))
+	} else {
+		(mock_streamable_http_server(true).await, None)
+	};
+	let version = if downgrade {
+		"2025-06-18"
+	} else {
+		"2025-11-25"
+	};
+	let guest = mock_streamable_http_server(true).await;
+	let targets = |bind: TestBind, add: bool| {
+		let mut servers = vec![("host", host.addr, false)];
+		if add {
+			servers.push(("guest", guest.addr, false));
+		}
+		bind.with_multiplex_mcp_backend_prefix_mode("mcp", servers, true, vec![], McpPrefixMode::Always)
+	};
+	let bind = targets(
+		setup_proxy_test(r#"{"config":{"mcp":{"dynamicTargets":true,"sessionTasks":true}}}"#).unwrap(),
+		false,
+	)
+	.with_bind(simple_bind())
+	.with_route(basic_named_route(strng::new("/mcp")));
+	let io = bind.serve_real_listener(BIND_KEY).await;
+	let client = reqwest::Client::new();
+	let url = format!("http://{io}/mcp");
+	let mut request = mcp_initialize_body();
+	request["params"]["protocolVersion"] = "2025-11-25".into();
+	request["params"]["capabilities"] = json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+	let init = mcp_json_post(&client, &url, &request).send().await.unwrap();
+	let sid = init.headers()["mcp-session-id"].clone();
+	let reply = terminal_message(&init.text().await.unwrap(), 1);
+	assert_eq!(reply["result"]["protocolVersion"], version);
+	assert_eq!(
+		reply["result"]["capabilities"]["extensions"]
+			.get("io.modelcontextprotocol/tasks")
+			.is_some(),
+		!downgrade
+	);
+	assert_eq!(
+		reply["result"]["capabilities"]["tools"]["listChanged"],
+		true
+	);
+	let send = |body: serde_json::Value| {
+		mcp_json_post(&client, &url, &body)
+			.header("mcp-session-id", &sid)
+			.header("mcp-protocol-version", version)
+			.send()
+	};
+	send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
+	let get = client
+		.get(&url)
+		.header("accept", "text/event-stream")
+		.header("mcp-session-id", &sid)
+		.header("mcp-protocol-version", version)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
+	let mut events = std::pin::pin!(sse_stream::SseStream::from_bytes_stream(get.bytes_stream()));
+	let mut changed = async || {
+		while let Some(frame) = events.next().await {
+			if let Some(data) = frame.unwrap().data
+				&& !data.is_empty()
+			{
+				let value: serde_json::Value = serde_json::from_str(&data).unwrap();
+				assert_eq!(value["method"], "notifications/tools/list_changed");
+				return;
+			}
+		}
+		panic!("closed GET stream");
+	};
+	let list = async |id: i64| {
+		let r = send(json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}))
+			.await
+			.unwrap()
+			.error_for_status()
+			.unwrap();
+		terminal_message(&r.text().await.unwrap(), id)["result"]["tools"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|v| v["name"].as_str().unwrap().to_string())
+			.sorted()
+			.collect_vec()
+	};
+	let original = list(2).await;
+	assert!(
+		original
+			.iter()
+			.any(|n| n.starts_with("host_") && n.ends_with("_echo"))
+	);
+	let bind = targets(bind, true);
+	tokio::time::timeout(Duration::from_secs(5), changed())
+		.await
+		.unwrap();
+	// Race two first requests to the new server. They must share the handshake.
+	let (a, b) = tokio::join!(list(3), list(4));
+	assert_eq!(a, b);
+	assert!(a.iter().any(|n| n == "guest_echo"));
+	assert_eq!(*guest.init_counter.lock().await, 1);
+	let bind = targets(bind, false);
+	tokio::time::timeout(Duration::from_secs(5), changed())
+		.await
+		.unwrap();
+	assert_eq!(list(5).await, original);
+	let _bind = targets(bind, true);
+	tokio::time::timeout(Duration::from_secs(5), changed())
+		.await
+		.unwrap();
+	assert_eq!(list(6).await, a);
+	assert_eq!(*guest.init_counter.lock().await, 2);
+	if let Some(capture) = capture {
+		assert_eq!(
+			capture
+				.lock()
+				.unwrap()
+				.iter()
+				.filter(|r| r["method"] == "initialize")
+				.count(),
+			1
+		);
+	} else {
+		assert_eq!(*host.init_counter.lock().await, 1);
+	}
+}
+
+#[rstest::rstest]
+#[case(false, "2025-11-25", false)]
+#[case(true, "2025-06-18", false)]
+#[case(true, "2025-11-25", true)]
+#[tokio::test]
+async fn task_negotiation_on_explicit_session_initialize(
+	#[case] enabled: bool,
+	#[case] version: &str,
+	#[case] expected: bool,
+) {
+	use serde_json::json;
+	let (mock, capture) = mock_mrtr_streamable_http_server().await;
+	let cfg = json!({"config":{"mcp":{"sessionTasks":enabled}}});
+	let bind = setup_proxy_test(&cfg.to_string())
+		.unwrap()
+		.with_mcp_backend(mock.addr, true, false)
+		.with_bind(simple_bind())
+		.with_route(basic_route(mock.addr));
+	let io = bind.serve_real_listener(BIND_KEY).await;
+	let mut body = mcp_initialize_body();
+	body["params"]["protocolVersion"] = version.into();
+	body["params"]["capabilities"] = json!({"sampling":{}, "extensions":{"io.modelcontextprotocol/tasks":{}, "io.modelcontextprotocol/ui":{}}});
+	let response = mcp_json_post(&reqwest::Client::new(), &format!("http://{io}/mcp"), &body)
+		.send()
+		.await
+		.unwrap()
+		.error_for_status()
+		.unwrap();
+	let _ = response.text().await.unwrap();
+	let seen = capture.lock().unwrap();
+	let caps = &seen[0]["params"]["capabilities"];
+	assert!(caps.get("sampling").is_none());
+	assert_eq!(
+		caps["extensions"]
+			.get("io.modelcontextprotocol/tasks")
+			.is_some(),
+		expected
+	);
+	assert!(
+		caps["extensions"]
+			.get("io.modelcontextprotocol/ui")
+			.is_some()
+	);
+}
+
 #[tokio::test]
 async fn modern_task_round_trip_single_target() {
 	let mock = mock_task_streamable_http_server().await;

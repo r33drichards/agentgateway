@@ -484,6 +484,12 @@ pub struct RawMcpConfig {
 	#[serde(default, with = "serde_dur_option")]
 	#[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
 	session_ttl: Option<Duration>,
+	/// Keep Streamable HTTP sessions in memory and notify clients when MCP targets are added or removed. Requires session affinity.
+	#[serde(default)]
+	dynamic_targets: bool,
+	/// Forward the SEP-2663 tasks extension when a stateful Streamable HTTP client explicitly requests it with MCP 2025-11-25.
+	#[serde(default)]
+	session_tasks: bool,
 }
 
 #[apply(schema_de!)]
@@ -904,6 +910,10 @@ pub struct McpConfig {
 	#[serde(with = "serde_dur")]
 	#[cfg_attr(feature = "schema", schemars(with = "String"))]
 	pub session_ttl: Duration,
+	#[serde(default, skip_serializing_if = "crate::serdes::is_default")]
+	pub dynamic_targets: bool,
+	#[serde(default, skip_serializing_if = "crate::serdes::is_default")]
+	pub session_tasks: bool,
 }
 
 impl Config {

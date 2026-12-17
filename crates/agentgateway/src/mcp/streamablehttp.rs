@@ -210,9 +210,9 @@ impl StreamableHttpService {
 			return mcp::Error::InvalidSessionIdHeader.into();
 		};
 		resp.headers_mut().insert(HEADER_SESSION_ID, sid);
-		// Only sessions whose upstreams hold connection state are kept; every other session is
-		// rebuilt from its session ID on each request, with that request's policies.
-		if session.has_connection_teardown() {
+		// Dynamic sessions also need their original client negotiation when
+		// the target set changes. Their opaque session ID requires affinity.
+		if session.dynamic() || session.has_connection_teardown() {
 			self
 				.session_manager
 				.insert_session(backend_id, session, idle_ttl);

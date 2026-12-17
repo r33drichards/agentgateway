@@ -14,6 +14,18 @@ use crate::*;
 pub(crate) struct Messages(BoxStream<'static, Result<ServerJsonRpcMessage, ClientError>>);
 
 impl Messages {
+	pub(super) fn target_changes(rx: tokio::sync::watch::Receiver<()>) -> Self {
+		Self(
+			tokio_stream::wrappers::WatchStream::from_changes(rx)
+				.map(|()| {
+					Ok(ServerJsonRpcMessage::notification(
+						rmcp::model::ServerNotification::ToolListChangedNotification(Default::default()),
+					))
+				})
+				.boxed(),
+		)
+	}
+
 	/// pending returns a stream that never returns any messages. It is not an empty stream that closes immediately; it hangs forever.
 	pub fn pending() -> Self {
 		Messages(futures::stream::pending().boxed())

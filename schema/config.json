@@ -1211,6 +1211,16 @@
             "null"
           ],
           "default": null
+        },
+        "dynamicTargets": {
+          "description": "Keep Streamable HTTP sessions in memory and notify clients when MCP targets are added or removed. Requires session affinity.",
+          "type": "boolean",
+          "default": false
+        },
+        "sessionTasks": {
+          "description": "Forward the SEP-2663 tasks extension when a stateful Streamable HTTP client explicitly requests it with MCP 2025-11-25.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false

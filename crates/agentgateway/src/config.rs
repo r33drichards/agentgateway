@@ -653,6 +653,8 @@ pub fn parse_config(
 			node_id: ENV.node_id.clone(),
 		},
 		mcp: crate::McpConfig {
+			dynamic_targets: raw.mcp.as_ref().is_some_and(|m| m.dynamic_targets),
+			session_tasks: raw.mcp.as_ref().is_some_and(|m| m.session_tasks),
 			session_ttl: raw
 				.mcp
 				.as_ref()

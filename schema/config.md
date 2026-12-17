@@ -102,6 +102,8 @@
 |`config.session.key`|string|The AES-256-GCM session protection key to be used for session tokens.<br>If not set, a key is generated when the config file or database is writable.<br>Set to `disabled` to leave sessions unencrypted.<br>For example, generated via `openssl rand -hex 32`.|
 |`config.mcp`|object|MCP gateway settings.|
 |`config.mcp.sessionTtl`|string|Time to live for MCP sessions before they are closed automatically. Defaults to 30 minutes.|
+|`config.mcp.dynamicTargets`|boolean|Keep Streamable HTTP sessions in memory and notify clients when MCP targets are added or removed. Requires session affinity.|
+|`config.mcp.sessionTasks`|boolean|Forward the SEP-2663 tasks extension when a stateful Streamable HTTP client explicitly requests it with MCP 2025-11-25.|
 |`config.sensitiveHeaders`|[]string|Additional request headers whose values should be redacted from trace and debug output.|
 |`config.customFunctions`|string|Custom CEL functions available to all CEL expressions. These can define re-usable snippets that<br>can be used in any expressions.<br>Configure as a block string containing one or more definitions, for example:<br>`customFunctions: |`<br>`  isInternal() { request.headers["x-env"] == "internal" }`<br>`  this.joined(prefix, parts...) { prefix + this + parts.join("") }`|
 |`config.connectionTerminationDeadline`|string|Maximum time to wait for connections to close gracefully during shutdown.|
